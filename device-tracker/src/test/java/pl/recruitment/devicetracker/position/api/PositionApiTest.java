@@ -9,14 +9,27 @@ import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.assertj.MvcTestResult;
 import pl.recruitment.devicetracker.IntegrationTest;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.awaitility.Awaitility.await;
 
+/**
+ * Zapis pozycji jest asynchroniczny (API → Kafka → konsument → baza),
+ * więc testy czekają na efekt w bazie przez Awaitility zamiast sprawdzać go od razu.
+ */
 class PositionApiTest extends IntegrationTest {
 
-    private static final String DEVICE = "phone-001";
+    private static final Duration PROCESSING_TIMEOUT = Duration.ofSeconds(10);
+
+    /**
+     * Każdy test ma własne urządzenie – wiadomości z poprzedniego testu, które konsument
+     * przetworzy z opóźnieniem, nie wpłyną na wynik kolejnego.
+     */
+    private final String device = "phone-" + UUID.randomUUID().toString().substring(0, 8);
 
     @BeforeEach
     void registerDevice() {
@@ -24,7 +37,7 @@ class PositionApiTest extends IntegrationTest {
                 .contentType(MediaType.APPLICATION_JSON)
                 .content("""
                         {"identifier": "%s", "name": "Telefon", "type": "PHONE"}
-                        """.formatted(DEVICE))
+                        """.formatted(device))
                 .exchange();
     }
 
@@ -36,13 +49,21 @@ class PositionApiTest extends IntegrationTest {
     }
 
     private MvcTestResult report(double latitude, double longitude, Instant recordedAt) {
-        return report(DEVICE, """
+        return report(device, """
                 {"latitude": %s, "longitude": %s, "recordedAt": "%s"}
                 """.formatted(latitude, longitude, recordedAt));
     }
 
     private MvcTestResult latest(String device) {
         return mvc.get().uri("/api/devices/{id}/positions/latest", device).exchange();
+    }
+
+    /** Czeka, aż konsument zapisze w historii urządzenia podaną liczbę pozycji. */
+    private void awaitStoredPositions(int expected) {
+        await().atMost(PROCESSING_TIMEOUT).untilAsserted(() ->
+                assertThat(jdbc.queryForObject(
+                        "SELECT count(*) FROM device_positions WHERE device_identifier = ?", Integer.class, device))
+                        .isEqualTo(expected));
     }
 
     private static Instant minutesAgo(int minutes) {
@@ -54,13 +75,14 @@ class PositionApiTest extends IntegrationTest {
     class Report {
 
         @Test
-        @DisplayName("przyjmuje pozycję: 202, a pozycja staje się ostatnią")
+        @DisplayName("przyjmuje pozycję: 202, a po przetworzeniu pozycja staje się ostatnią")
         void acceptsPosition() {
             Instant recordedAt = minutesAgo(1);
 
             assertThat(report(52.2297, 21.0122, recordedAt)).hasStatus(HttpStatus.ACCEPTED);
+            awaitStoredPositions(1);
 
-            MvcTestResult result = latest(DEVICE);
+            MvcTestResult result = latest(device);
             assertThat(result).hasStatusOk();
             assertThat(result).bodyJson().extractingPath("$.latitude").isEqualTo(52.2297);
             assertThat(result).bodyJson().extractingPath("$.longitude").isEqualTo(21.0122);
@@ -68,12 +90,17 @@ class PositionApiTest extends IntegrationTest {
         }
 
         @Test
-        @DisplayName("ponownie wysłana ta sama pozycja nie powoduje błędu")
-        void acceptsRepeatedPosition() {
-            Instant recordedAt = minutesAgo(1);
+        @DisplayName("ponownie wysłana ta sama pozycja zapisuje się tylko raz")
+        void storesRepeatedPositionOnce() {
+            Instant recordedAt = minutesAgo(2);
             report(52.0, 21.0, recordedAt);
-
             assertThat(report(52.0, 21.0, recordedAt)).hasStatus(HttpStatus.ACCEPTED);
+
+            // Kolejna, inna pozycja: wiadomości jednego urządzenia są przetwarzane po kolei,
+            // więc gdy ona jest zapisana, powtórka też została już obsłużona
+            report(52.1, 21.1, minutesAgo(1));
+
+            awaitStoredPositions(2);
         }
 
         @Test
@@ -100,7 +127,7 @@ class PositionApiTest extends IntegrationTest {
         @Test
         @DisplayName("odrzuca brak czasu pomiaru: 400")
         void rejectsMissingTimestamp() {
-            assertThat(report(DEVICE, """
+            assertThat(report(device, """
                     {"latitude": 52.0, "longitude": 21.0}
                     """)).hasStatus(HttpStatus.BAD_REQUEST);
         }
@@ -123,16 +150,17 @@ class PositionApiTest extends IntegrationTest {
         void returnsNewestByRecordedTime() {
             report(50.0, 20.0, minutesAgo(1));   // nowsza
             report(10.0, 10.0, minutesAgo(30));  // starsza, ale dotarła później
+            awaitStoredPositions(2);
 
-            assertThat(latest(DEVICE)).bodyJson().extractingPath("$.latitude").isEqualTo(50.0);
+            assertThat(latest(device)).bodyJson().extractingPath("$.latitude").isEqualTo(50.0);
         }
 
         @Test
         @DisplayName("zwraca 404, gdy urządzenie nie wysłało jeszcze pozycji")
         void returnsNotFoundWithoutPositions() {
-            assertThat(latest(DEVICE)).hasStatus(HttpStatus.NOT_FOUND)
+            assertThat(latest(device)).hasStatus(HttpStatus.NOT_FOUND)
                     .bodyJson().extractingPath("$.detail")
-                    .isEqualTo("Device 'phone-001' has not reported any position yet");
+                    .isEqualTo("Device '%s' has not reported any position yet".formatted(device));
         }
 
         @Test

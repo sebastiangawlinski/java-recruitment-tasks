@@ -14,6 +14,24 @@ spring:
     hibernate:
       # Schemat zakłada wyłącznie Flyway; Hibernate tylko sprawdza zgodność encji
       ddl-auto: validate
+  kafka:
+    bootstrap-servers: ${KAFKA_SERVERS:localhost:9094}
+    producer:
+      acks: all
+      value-serializer: org.springframework.kafka.support.serializer.JacksonJsonSerializer
+      properties:
+        # Wiadomość to czysty JSON – bez nazwy klasy Javy w nagłówkach (format nie zależy od kodu producenta)
+        spring.json.add.type.headers: false
+    consumer:
+      group-id: device-tracker
+      auto-offset-reset: earliest
+      # ErrorHandlingDeserializer: wiadomość, której nie da się odczytać, jest pomijana z logiem błędu,
+      # zamiast blokować konsumenta w nieskończonej pętli ponowień
+      value-deserializer: org.springframework.kafka.support.serializer.ErrorHandlingDeserializer
+      properties:
+        spring.deserializer.value.delegate.class: org.springframework.kafka.support.serializer.JacksonJsonDeserializer
+        spring.json.value.default.type: pl.recruitment.devicetracker.position.PositionReported
+        spring.json.use.type.headers: false
 
 management:
   endpoints:

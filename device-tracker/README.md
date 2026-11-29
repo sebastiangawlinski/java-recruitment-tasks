@@ -13,8 +13,11 @@ Serwis backendowy do rejestracji urządzeń mobilnych oraz zbierania i przechowy
 docker compose up --build
 ```
 
+Uruchamia aplikację, PostgreSQL i Kafkę.
+
 - Swagger UI: http://localhost:8080/swagger-ui.html
 - Health: http://localhost:8080/actuator/health
+- Kafka z poziomu hosta (np. narzędzia): `localhost:9094`
 
 ## API
 
@@ -40,6 +43,8 @@ curl -X POST http://localhost:8080/api/devices/phone-001/positions \
 curl http://localhost:8080/api/devices/phone-001/positions/latest
 ```
 
+Pozycja jest zapisywana asynchronicznie (przez Kafkę), więc `positions/latest` pokazuje ją po chwili – zwykle po kilku milisekundach od odpowiedzi `202`.
+
 Typy urządzeń: `PHONE`, `TABLET`, `WEARABLE`, `VEHICLE`, `OTHER`.
 Błędy zwracane są w formacie Problem Details (RFC 9457); błędy walidacji zawierają pole `errors` z listą niepoprawnych pól.
 
@@ -54,7 +59,8 @@ mvnw.cmd verify      # Windows
 
 - Java 21, Spring Boot 4 (wirtualne wątki)
 - PostgreSQL + Flyway (wersjonowany schemat)
-- Testcontainers – testy integracyjne na prawdziwym PostgreSQL
+- Apache Kafka (tryb KRaft) – kolejka pozycji między API a bazą
+- Testcontainers – testy integracyjne na prawdziwym PostgreSQL i Kafce; Awaitility do sprawdzania efektów asynchronicznych
 - springdoc-openapi – dokumentacja API i Swagger UI
 
 ## Decyzje
@@ -66,10 +72,23 @@ mvnw.cmd verify      # Windows
 - **Dwie tabele pozycji**: pełna historia (tylko dopisywanie) i osobno ostatnia pozycja (jeden wiersz na urządzenie, upsert). Odczyt bieżącej pozycji nie przeszukuje historii.
 - **„Ostatnia” = najnowszy czas pomiaru, a nie ostatnio odebrana** – urządzenia na słabym zasięgu wysyłają zaległe pozycje z opóźnieniem. Pilnuje tego warunek w `INSERT ... ON CONFLICT DO UPDATE ... WHERE`.
 - **Ta sama pozycja zapisuje się tylko raz** – kluczem historii jest (urządzenie, czas pomiaru), więc ponowione wysłanie tej samej pozycji (retry po zerwanym połączeniu) nie tworzy duplikatu.
-- **Istnienia urządzenia pilnuje klucz obcy**, a nie osobne zapytanie – jeden zapis mniej przy każdej pozycji.
 - **Pozycje przez JDBC (`JdbcClient`), urządzenia przez JPA** – pozycje to prosty strumień rekordów zapisywany SQL-em specyficznym dla PostgreSQL; urządzenia to klasyczne CRUD.
-- **`202 Accepted` przy wysłaniu pozycji** – kontrakt od początku zakłada przetwarzanie asynchroniczne, więc dodanie kolejki nie zmieni API dla urządzeń.
 - **Czas z przyszłości odrzucany z tolerancją 5 minut** – zegary urządzeń bywają lekko przestawione.
+
+### Kafka
+
+```
+urządzenie ──POST──► API ──► topik device-positions ──► konsument ──► PostgreSQL
+              ◄─ 202 ─┘        (6 partycji, klucz = urządzenie)
+```
+
+- **API tylko waliduje i publikuje**, zapis do bazy robi konsument. Szczyty ruchu buforuje Kafka, a nie baza.
+- **Kluczem wiadomości jest identyfikator urządzenia** – pozycje jednego urządzenia trafiają do tej samej partycji i są przetwarzane po kolei; różne urządzenia przetwarzają się równolegle.
+- **`202` dopiero po potwierdzeniu z Kafki** (`acks=all`, API czeka na wynik wysyłki) – odpowiedź oznacza, że pozycja jest bezpiecznie zapisana w kolejce. Czekanie jest tanie dzięki wirtualnym wątkom.
+- **Nieznane urządzenie → `404` od razu** – API sprawdza istnienie urządzenia (odczyt po kluczu głównym), zanim cokolwiek trafi do kolejki. Dzięki temu konsument nie dostaje wiadomości, których nie da się zapisać.
+- **Dostarczenie „co najmniej raz”** – ta sama wiadomość może zostać przetworzona ponownie (np. po restarcie); zapis jest na to odporny (patrz wyżej: ta sama pozycja zapisuje się tylko raz).
+- **Wiadomości jako czysty JSON** (bez nazw klas Javy w nagłówkach), a wiadomość, której nie da się odczytać, jest pomijana z logiem błędu (`ErrorHandlingDeserializer`) zamiast blokować konsumenta.
+- **Koszt: ostateczna spójność** – ostatnia pozycja jest widoczna z opóźnieniem rzędu milisekund.
 
 ## Skalowanie
 
@@ -79,19 +98,20 @@ Wymaganie: bardzo duża liczba urządzeń, które jednocześnie wysyłają pozyc
 
 - **Aplikacja jest bezstanowa** – można uruchomić wiele instancji za load balancerem; cały stan jest w bazie.
 - **Wirtualne wątki** – tysiące równoległych żądań nie wyczerpują puli wątków serwera.
-- **Tani zapis pozycji** – dwa zapytania w jednej transakcji, bez dodatkowego odczytu (istnienia urządzenia pilnuje klucz obcy).
+- **Kolejka Kafka między API a bazą** – API odpowiada szybko niezależnie od obciążenia bazy; konsumentów można dołożyć do liczby partycji (6), uruchamiając więcej instancji aplikacji.
+- **Tani zapis pozycji** – dwa zapytania w jednej transakcji, wykonywane przez konsumenta.
 - **Tani odczyt bieżącej pozycji** – jeden wiersz po kluczu głównym, niezależnie od rozmiaru historii.
-- **Odporność na ponowienia i złą kolejność** – przygotowuje grunt pod przetwarzanie asynchroniczne, gdzie wiadomość może przyjść dwa razy.
+- **Odporność na ponowienia i złą kolejność** – wiadomość przetworzona dwa razy albo zaległa pozycja nie psują danych.
 
 ### Kolejne kroki (niezaimplementowane)
 
 W kolejności, w jakiej wprowadzałbym je przy rosnącym ruchu:
 
-1. **Kolejka (Kafka) między API a bazą** – API tylko waliduje i publikuje zdarzenie (kluczem jest identyfikator urządzenia, więc pozycje jednego urządzenia trafiają do jednej partycji i zachowują kolejność). Konsument zapisuje do bazy. Szczyty ruchu buforuje kolejka, a nie baza. Kontrakt `202 Accepted` już to zakłada.
-2. **Zapis wsadowy** – konsument zapisuje pozycje paczkami zamiast pojedynczo; dodatkowo endpoint przyjmujący wiele pozycji naraz (urządzenia zbierają je offline).
+1. **Zapis wsadowy** – konsument zapisuje pozycje paczkami zamiast pojedynczo; dodatkowo endpoint przyjmujący wiele pozycji naraz (urządzenia zbierają je offline).
+2. **Topik błędów (dead letter topic)** – wiadomości, których nie udało się zapisać mimo ponowień, trafiają do osobnego topicu do analizy, zamiast być tylko logowane.
 3. **Partycjonowanie historii po czasie** (partycjonowanie deklaratywne PostgreSQL albo TimescaleDB) i polityka retencji – stare dane usuwa się całymi partycjami, indeksy pozostają małe.
-4. **Cache ostatnich pozycji (Redis)** – gdy odczytów bieżącej pozycji będzie dużo.
-5. **Repliki bazy do odczytu** – odciążenie głównej bazy od zapytań o listy i historię.
+4. **Cache urządzeń i ostatnich pozycji (Redis)** – sprawdzenie istnienia urządzenia przy każdej pozycji i odczyty bieżącej pozycji bez obciążania bazy.
+5. **Repliki bazy do odczytu, klaster Kafki** – odciążenie głównej bazy; produkcyjnie co najmniej 3 brokery i replikacja topiców.
 
 ### Czego świadomie brakuje
 

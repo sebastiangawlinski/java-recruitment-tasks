@@ -21,7 +21,7 @@ public abstract class IntegrationTest {
     protected MockMvcTester mvc;
 
     @Autowired
-    private JdbcTemplate jdbc;
+    protected JdbcTemplate jdbc;
 
     @BeforeEach
     void cleanDatabase() {
