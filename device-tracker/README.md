@@ -2,8 +2,6 @@
 
 Serwis backendowy do rejestracji urządzeń mobilnych oraz zbierania i przechowywania ich pozycji GPS.
 
-*(w przygotowaniu – gotowe urządzenia i pozycje GPS; kolejka Kafka w kolejnym kroku)*
-
 ## Wymagania
 
 - Docker – do uruchomienia serwisu i do testów integracyjnych (Testcontainers)
