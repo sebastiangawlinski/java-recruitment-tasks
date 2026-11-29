@@ -12,6 +12,8 @@ import org.springframework.web.context.request.WebRequest;
 import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExceptionHandler;
 import pl.recruitment.devicetracker.device.DeviceAlreadyRegisteredException;
 import pl.recruitment.devicetracker.device.DeviceNotFoundException;
+import pl.recruitment.devicetracker.position.NoPositionReportedException;
+import pl.recruitment.devicetracker.position.PositionFromFutureException;
 
 import java.util.Map;
 import java.util.TreeMap;
@@ -31,6 +33,16 @@ class ApiExceptionHandler extends ResponseEntityExceptionHandler {
     @ExceptionHandler
     ProblemDetail handle(DeviceAlreadyRegisteredException e) {
         return ProblemDetail.forStatusAndDetail(HttpStatus.CONFLICT, e.getMessage());
+    }
+
+    @ExceptionHandler
+    ProblemDetail handle(NoPositionReportedException e) {
+        return ProblemDetail.forStatusAndDetail(HttpStatus.NOT_FOUND, e.getMessage());
+    }
+
+    @ExceptionHandler
+    ProblemDetail handle(PositionFromFutureException e) {
+        return ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST, e.getMessage());
     }
 
     /** Dokłada do odpowiedzi listę pól, które nie przeszły walidacji. */
