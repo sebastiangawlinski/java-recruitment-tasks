@@ -1,0 +1,4 @@
+# Skrypt mvnw jest uruchamiany w kontenerze Linuksa – musi mieć końce linii LF
+mvnw text eol=lf
+*.sh text eol=lf
+mvnw.cmd text eol=crlf

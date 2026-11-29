@@ -1,0 +1,15 @@
+# Build
+target/
+
+# IDE
+.idea/
+*.iml
+.vscode/
+*.icls
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Treść zadania jest poufna (dokument wewnętrzny) – nie commitujemy
+*.pdf
