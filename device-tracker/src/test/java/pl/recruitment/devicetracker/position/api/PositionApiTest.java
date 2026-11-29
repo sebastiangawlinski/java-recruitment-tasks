@@ -69,7 +69,7 @@ class PositionApiTest extends IntegrationTest {
 
         @Test
         @DisplayName("ponownie wysłana ta sama pozycja nie powoduje błędu")
-        void isIdempotent() {
+        void acceptsRepeatedPosition() {
             Instant recordedAt = minutesAgo(1);
             report(52.0, 21.0, recordedAt);
 
