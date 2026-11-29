@@ -1,0 +1,26 @@
+spring:
+  application:
+    name: device-tracker
+  threads:
+    virtual:
+      # Wirtualne wątki – tani wątek na żądanie przy dużej liczbie równoległych połączeń
+      enabled: true
+  datasource:
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/devicetracker}
+    username: ${DB_USERNAME:devicetracker}
+    password: ${DB_PASSWORD:devicetracker}
+  jpa:
+    open-in-view: false
+    hibernate:
+      # Schemat zakłada wyłącznie Flyway; Hibernate tylko sprawdza zgodność encji
+      ddl-auto: validate
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health, info
+  endpoint:
+    health:
+      probes:
+        enabled: true
